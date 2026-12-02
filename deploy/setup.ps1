@@ -14,7 +14,8 @@
   7. 작업 스케줄러에 10분마다 자동 업데이트(deploy/update.ps1) 등록
 
   여러 번 실행해도 안전합니다 (.env 의 기존 값은 덮어쓰지 않음). 새 비밀값으로 재생성하려면
-  아직 운영 DB가 없는 경우에만 -OverwriteEnv 를 명시적으로 사용합니다.
+  아직 운영 DB가 없는 경우에만 -OverwriteEnv 를 명시적으로 사용합니다 (덮어쓰기 전에 .env.bak-<시각> 으로 백업, 같은 제한 권한).
+  MagicDNS/사설 DNS 이름으로 접속하려면 -AllowedHosts "pc.my-tailnet.ts.net" (또는 ".my-tailnet.ts.net") 를 줍니다.
 
 .EXAMPLE
   # 관리자 PowerShell 에서, 저장소 폴더(예: C:\sugo)에서:
@@ -32,6 +33,8 @@ param(
   [switch]$AllowTailscale,
   # Docker 프로그램 허용 규칙을 개인 네트워크 + 로컬 서브넷으로 좁힌다
   [switch]$FixDockerRules,
+  # 이름으로 접속할 때 허용할 호스트 (쉼표 구분). 예: pc.my-tailnet.ts.net 또는 .my-tailnet.ts.net (그 아래 전부)
+  [string]$AllowedHosts = "",
   # 평소 로그인 계정이 아닌 다른 계정으로 실행하는 것을 허용 (권장하지 않음)
   [switch]$AllowOtherUser,
   [int]$UpdateEveryMinutes = 10
@@ -100,6 +103,9 @@ $created = $false
 if (-not (Test-Path $envFile) -or $OverwriteEnv) {
   if ((Test-Path $envFile) -and $OverwriteEnv) {
     Write-Warning "-OverwriteEnv: 기존 .env 전체를 새 비밀값으로 교체합니다. 운영 DB가 있으면 즉시 중단하세요."
+    # 덮어쓰기 전에 타임스탬프 백업 (같은 제한 권한, 값은 출력하지 않음)
+    $envBackup = Backup-EnvFile -Path $envFile
+    Write-Host "기존 .env 를 백업했습니다: $envBackup (비밀값이 들어 있으니 필요 없어지면 직접 지우세요)"
   }
   $content = @(
     "# deploy/setup.ps1 이 $(Get-Date -Format 'yyyy-MM-dd HH:mm') 에 생성. 커밋 금지.",
@@ -108,7 +114,7 @@ if (-not (Test-Path $envFile) -or $OverwriteEnv) {
     "SETUP_CODE=$(New-SetupCode)",
     "WEB_PORT=$Port",
     "WEB_BIND=0.0.0.0",
-    "ALLOWED_HOSTS=",
+    "ALLOWED_HOSTS=$(Format-AllowedHosts $AllowedHosts)",
     "SUGO_IMAGE_REPO=$($script:SugoDefaultRepo)",
     "SUGO_IMAGE=",
     "BACKUP_DIR=./backups",
@@ -127,6 +133,7 @@ if ($pw.Length -lt 32 -or $pw -match '__|generated|change|example' -or $pw -notm
 # 예전 .env 에 없던 값 채우기
 if (-not $cfg["PIN_PEPPER"]) { Set-EnvValue $envFile "PIN_PEPPER" (New-RandomHex 32) }
 if (-not $cfg["SETUP_CODE"]) { Set-EnvValue $envFile "SETUP_CODE" (New-SetupCode) }
+if ($AllowedHosts) { Set-EnvValue $envFile "ALLOWED_HOSTS" (Format-AllowedHosts $AllowedHosts) }
 if (-not $cfg["SUGO_IMAGE_REPO"]) { Set-EnvValue $envFile "SUGO_IMAGE_REPO" $script:SugoDefaultRepo }
 if ($cfg["SUGO_IMAGE"] -and -not (Test-ImageRef $cfg["SUGO_IMAGE"])) {
   # 태그(:latest)는 쓰지 않는다. update.ps1 이 서명 확인 후 digest 로 채운다.

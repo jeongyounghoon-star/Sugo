@@ -17,6 +17,8 @@ $script:CosignImage = "ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2
 
 $script:DeployMutexName = "Global\SugoDeploy"
 $script:MaintenanceLockMaxAge = [TimeSpan]::FromHours(6)
+# A lock stamped further in the future than this (clock skew allowance) cannot be trusted.
+$script:MaintenanceLockMaxFuture = [TimeSpan]::FromMinutes(5)
 
 # ---------------------------------------------------------------- helpers
 function Invoke-Native {
@@ -56,6 +58,18 @@ function Set-EnvValue {
   if (-not $found) { $lines.Add("$Key=$Value") }
   # WriteAllText on the existing file truncates in place, so the restricted ACL stays.
   [System.IO.File]::WriteAllText($Path, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Format-AllowedHosts {
+  <# Validates and normalizes an ALLOWED_HOSTS list ("a.example, .tailnet.ts.net"). Throws on anything but host names. #>
+  param([AllowEmptyString()][string]$Value = "")
+  $items = @($Value -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+  foreach ($h in $items) {
+    if ($h -notmatch '^\.?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$') {
+      throw "invalid host name in AllowedHosts: '$h' (use names like pc.my-tailnet.ts.net, or .my-tailnet.ts.net for everything below it)"
+    }
+  }
+  return ($items -join ",")
 }
 
 function Test-ImageRef {
@@ -183,11 +197,24 @@ function New-MaintenanceLock {
   return $path
 }
 
+function Test-ProcessAlive {
+  param([int]$ProcessId)
+  if ($ProcessId -le 0) { return $false }
+  return [bool](Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)
+}
+
 function Get-MaintenanceLockStatus {
+  <#
+    Stale (safe to reclaim) when ANY of:
+      - older than MaintenanceLockMaxAge
+      - stamped in the future (beyond a small clock-skew allowance): a bad clock must not pin updates off forever
+      - the recorded PID is no longer running (the restore died without cleaning up)
+    A lock with no readable PID falls back to the age rule only.
+  #>
   param([Parameter(Mandatory)][string]$Root)
   $path = Join-Path $Root "maintenance.lock"
   if (-not (Test-Path -LiteralPath $path)) {
-    return [pscustomobject]@{ Exists = $false; Stale = $false; Path = $path; Age = [TimeSpan]::Zero; ProcessId = $null; Operation = $null }
+    return [pscustomobject]@{ Exists = $false; Stale = $false; StaleReason = $null; Path = $path; Age = [TimeSpan]::Zero; ProcessId = $null; Operation = $null }
   }
 
   $item = Get-Item -LiteralPath $path
@@ -203,14 +230,42 @@ function Get-MaintenanceLockStatus {
     # Legacy/corrupt locks use the file timestamp so they can still age out safely.
   }
   $age = [DateTimeOffset]::UtcNow - $created.ToUniversalTime()
+  $reason = $null
+  if ($age -ge $script:MaintenanceLockMaxAge) { $reason = "too old" }
+  elseif ($age -lt $script:MaintenanceLockMaxFuture.Negate()) { $reason = "timestamp in the future" }
+  elseif ($null -ne $processId -and -not (Test-ProcessAlive $processId)) { $reason = "process $processId is not running" }
   return [pscustomobject]@{
     Exists = $true
-    Stale = ($age -ge $script:MaintenanceLockMaxAge)
+    Stale = ($null -ne $reason)
+    StaleReason = $reason
     Path = $path
     Age = $age
     ProcessId = $processId
     Operation = $operation
   }
+}
+
+function Backup-EnvFile {
+  <#
+    Copies .env to ".env.bak-<timestamp>" next to it before it is overwritten. Never prints values.
+    On Windows the copy gets the same restricted ACL as .env (this user + SYSTEM + Administrators);
+    elsewhere (CI) it is chmod 600. Returns the backup path, or $null if there was no .env.
+  #>
+  param([Parameter(Mandatory)][string]$Path)
+  if (-not (Test-Path -LiteralPath $Path)) { return $null }
+  $stamp = [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss")
+  $backup = "$Path.bak-$stamp"
+  $n = 1
+  while (Test-Path -LiteralPath $backup) { $backup = "$Path.bak-$stamp-$n"; $n++ }
+  Copy-Item -LiteralPath $Path -Destination $backup
+  if ([System.Environment]::OSVersion.Platform -eq "Win32NT") {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $r = Invoke-Native icacls @($backup, "/inheritance:r", "/grant:r", "*$($sid):(R,W)", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
+  } else {
+    $r = Invoke-Native chmod @("600", $backup)
+  }
+  if ($r.Code -ne 0) { Remove-Item -LiteralPath $backup -Force; throw "could not restrict permissions on the .env backup (exit $($r.Code))" }
+  return $backup
 }
 
 function Get-SugoFirewallPolicy {

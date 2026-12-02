@@ -105,6 +105,20 @@ describe("요청 보호", () => {
     expect(isAllowedHost("sugo.home:3000", "sugo.home")).toBe(true);
   });
 
+  it("ALLOWED_HOSTS: 정확한 이름 / 점으로 시작하는 접미사 (MagicDNS)", () => {
+    const magic = "desktop-rm71lgc.my-tailnet.ts.net";
+    expect(isAllowedHost(magic + ":3000", "")).toBe(false); // 설정 전에는 막힘
+    expect(isAllowedHost(magic + ":3000", magic)).toBe(true);
+    expect(isAllowedHost("other.my-tailnet.ts.net", magic)).toBe(false); // 정확한 이름만
+    expect(isAllowedHost(magic.toUpperCase(), ".My-Tailnet.ts.net")).toBe(true);
+    expect(isAllowedHost("a.b.my-tailnet.ts.net", " .my-tailnet.ts.net , sugo.home")).toBe(true);
+    // 접미사는 점 경계에서만, 빈 "." 는 아무것도 허용하지 않음
+    expect(isAllowedHost("evilmy-tailnet.ts.net", ".my-tailnet.ts.net")).toBe(false);
+    expect(isAllowedHost("my-tailnet.ts.net", ".my-tailnet.ts.net")).toBe(false);
+    expect(isAllowedHost("evil.example.com", ".")).toBe(false);
+    expect(isAllowedHost("evil.com:1:2", ".com")).toBe(false);
+  });
+
   it("JSON이 아닌 쓰기 요청 거부 (CSRF)", async () => {
     const r = new Request(BASE + "/api/profiles", {
       method: "POST",
