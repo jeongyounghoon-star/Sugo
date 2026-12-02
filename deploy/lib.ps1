@@ -260,11 +260,12 @@ function Backup-EnvFile {
   Copy-Item -LiteralPath $Path -Destination $backup
   if ([System.Environment]::OSVersion.Platform -eq "Win32NT") {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $r = Invoke-Native icacls @($backup, "/inheritance:r", "/grant:r", "*$($sid):(R,W)", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
+    & icacls $backup /inheritance:r /grant:r "*$($sid):(R,W)" "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
   } else {
-    $r = Invoke-Native chmod @("600", $backup)
+    & chmod 600 $backup | Out-Null
   }
-  if ($r.Code -ne 0) { Remove-Item -LiteralPath $backup -Force; throw "could not restrict permissions on the .env backup (exit $($r.Code))" }
+  $code = $LASTEXITCODE
+  if ($code -ne 0) { Remove-Item -LiteralPath $backup -Force; throw "could not restrict permissions on the .env backup (exit $code)" }
   return $backup
 }
 
