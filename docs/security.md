@@ -81,7 +81,7 @@
 | SQL 은 **Drizzle ORM 파라미터 바인딩만** (문자열로 SQL 조립 없음) | `db/`, `*/repo.ts` |
 | **요청 크기 제한** (진도 128KB, 그 외 1~2KB) → 413 | `lib/server/http.ts` |
 | **rate limit** (토큰 버킷, 읽기/쓰기 별) → 429 | `lib/server/rateLimit.ts` |
-| **Host 허용 목록** (IP/localhost/*.local/ALLOWED_HOSTS) | DNS 리바인딩 방어 |
+| **Host 허용 목록** (IP/localhost/*.local/ALLOWED_HOSTS; `.tailnet.ts.net` 처럼 점으로 시작하는 항목은 그 아래 이름 전부) | DNS 리바인딩 방어 |
 | **Origin 불일치 거부 + 쓰기는 `application/json` 만** | CSRF 방어 (다른 웹사이트가 태블릿 브라우저를 통해 요청하는 것) |
 | 보안 헤더: CSP(`default-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'` …), `X-Content-Type-Options`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `X-Frame-Options`, COOP/CORP, `X-Powered-By` 제거 | `next.config.ts` |
 | **부모 PIN** (숫자 **6~10자리**, `scrypt(HMAC(PIN_PEPPER, PIN))` + salt 로 저장) | `lib/server/pin.ts` |

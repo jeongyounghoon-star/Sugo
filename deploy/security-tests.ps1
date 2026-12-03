@@ -49,6 +49,69 @@ try {
   $record.createdAt = [DateTimeOffset]::UtcNow.AddHours(-7).ToString("o")
   Set-Content -LiteralPath $lockPath -Value ($record | ConvertTo-Json -Compress) -Encoding ASCII
   Assert-True (Get-MaintenanceLockStatus $tempRoot).Stale "old maintenance lock was not marked stale"
+
+  # A timestamp in the future (bad clock / tampering) must not pin updates off forever.
+  $record.createdAt = [DateTimeOffset]::UtcNow.AddDays(30).ToString("o")
+  Set-Content -LiteralPath $lockPath -Value ($record | ConvertTo-Json -Compress) -Encoding ASCII
+  $future = Get-MaintenanceLockStatus $tempRoot
+  Assert-True ($future.Stale -and $future.StaleReason -like "*future*") "future-dated maintenance lock was not reclaimed"
+  # ... but small clock skew is tolerated while the owner is alive.
+  $record.createdAt = [DateTimeOffset]::UtcNow.AddMinutes(2).ToString("o")
+  Set-Content -LiteralPath $lockPath -Value ($record | ConvertTo-Json -Compress) -Encoding ASCII
+  Assert-True (-not (Get-MaintenanceLockStatus $tempRoot).Stale) "small clock skew made a live lock stale"
+
+  # Fresh timestamp but the owning process is gone (restore crashed): reclaim.
+  $record.createdAt = [DateTimeOffset]::UtcNow.ToString("o")
+  $record.processId = 999999999
+  Set-Content -LiteralPath $lockPath -Value ($record | ConvertTo-Json -Compress) -Encoding ASCII
+  $dead = Get-MaintenanceLockStatus $tempRoot
+  Assert-True ($dead.Stale -and $dead.StaleReason -like "*not running*") "maintenance lock of a dead PID was not reclaimed"
+  # Fresh timestamp and a live PID: keep (restore in progress).
+  $record.processId = $PID
+  Set-Content -LiteralPath $lockPath -Value ($record | ConvertTo-Json -Compress) -Encoding ASCII
+  Assert-True (-not (Get-MaintenanceLockStatus $tempRoot).Stale) "maintenance lock of a live PID was reclaimed"
+  # Corrupt/legacy lock (no PID): falls back to the file timestamp, so a fresh one is kept.
+  Set-Content -LiteralPath $lockPath -Value "not json" -Encoding ASCII
+  Assert-True (-not (Get-MaintenanceLockStatus $tempRoot).Stale) "fresh legacy lock was reclaimed"
+  (Get-Item -LiteralPath $lockPath).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-7)
+  Assert-True (Get-MaintenanceLockStatus $tempRoot).Stale "old legacy lock was not reclaimed"
+  Assert-True (-not (Get-MaintenanceLockStatus (Join-Path $tempRoot "missing")).Exists) "missing lock reported as existing"
+
+  # .env handling: backup before overwrite (identical copy, a new file each time, restricted permissions),
+  # set/read round trip, and no secret in any output.
+  $envPath = Join-Path $tempRoot ".env"
+  $secret = "S3cretValue-" + [Guid]::NewGuid().ToString("N")
+  Assert-True ($null -eq (Backup-EnvFile -Path $envPath)) "backup of a missing .env should return nothing"
+  [System.IO.File]::WriteAllText($envPath, "POSTGRES_PASSWORD=$secret`nWEB_PORT=3000`n", (New-Object System.Text.UTF8Encoding($false)))
+  $b1 = Backup-EnvFile -Path $envPath
+  $b2 = Backup-EnvFile -Path $envPath
+  Assert-True ($b1 -ne $b2 -and (Test-Path -LiteralPath $b1) -and (Test-Path -LiteralPath $b2)) "env backups must not overwrite each other"
+  Assert-True ((Split-Path -Leaf $b1) -like ".env.bak-*") "env backup name is not .env.bak-<timestamp>"
+  Assert-True ((Get-Content -LiteralPath $b1 -Raw) -eq (Get-Content -LiteralPath $envPath -Raw)) "env backup differs from the original"
+  if ([System.Environment]::OSVersion.Platform -eq "Win32NT") {
+    $acl = @((Get-Acl -LiteralPath $b1).Access | ForEach-Object { $_.IdentityReference.Value })
+    Assert-True (-not ($acl | Where-Object { $_ -match 'Everyone|\\Users$|Authenticated Users' })) "env backup is readable by broad groups: $($acl -join ',')"
+  } else {
+    $mode = (& stat -c '%a' $b1)
+    Assert-True ($mode -eq "600") "env backup mode is $mode, expected 600"
+  }
+  Set-EnvValue $envPath "ALLOWED_HOSTS" "pc.my-tailnet.ts.net"
+  Set-EnvValue $envPath "ALLOWED_HOSTS" ".my-tailnet.ts.net"
+  $parsed = Read-EnvFile $envPath
+  Assert-True ($parsed["ALLOWED_HOSTS"] -eq ".my-tailnet.ts.net" -and $parsed["POSTGRES_PASSWORD"] -eq $secret -and $parsed["WEB_PORT"] -eq "3000") "Set-EnvValue/Read-EnvFile round trip failed"
+  Assert-True (@(Get-Content -LiteralPath $envPath | Where-Object { $_ -like "ALLOWED_HOSTS=*" }).Count -eq 1) "Set-EnvValue duplicated a key"
+  $threw = $false
+  try { Set-EnvValue $envPath "X" "a`nb" } catch { $threw = $true }
+  Assert-True $threw "Set-EnvValue accepted a multi-line value"
+
+  # ALLOWED_HOSTS validation (setup.ps1 -AllowedHosts).
+  Assert-True ((Format-AllowedHosts " PC.My-Tailnet.ts.net , .my-tailnet.ts.net ,") -eq "pc.my-tailnet.ts.net,.my-tailnet.ts.net") "Format-AllowedHosts did not normalize"
+  Assert-True ((Format-AllowedHosts "") -eq "") "Format-AllowedHosts of empty must be empty"
+  foreach ($badHost in @("evil.com/x", "a b", "*.ts.net", "a..b", "-a.com", "a.com;rm", "http://a.com", "a.com:3000", ".")) {
+    $rejected = $false
+    try { Format-AllowedHosts $badHost | Out-Null } catch { $rejected = $true }
+    Assert-True $rejected "Format-AllowedHosts accepted '$badHost'"
+  }
 } finally {
   Remove-Item -LiteralPath $tempRoot -Recurse -Force
 }
@@ -59,6 +122,37 @@ $tailscaleFirewall = Get-SugoFirewallPolicy -AllowTailscale
 Assert-True (($defaultFirewall.NonLanRanges -join ",").Contains("11.0.0.0-126.255.255.255")) "default policy does not block 100.64.0.0/10"
 Assert-True (($tailscaleFirewall.NonLanRanges -join ",").Contains("100.128.0.0-126.255.255.255")) "Tailscale policy did not carve out 100.64.0.0/10"
 Assert-True $tailscaleFirewall.TailscaleAllowed "Tailscale opt-in was not recorded"
+
+# Policy shape: the LAN allow rule is LocalSubnet only; Tailscale gets exactly 100.64.0.0/10 and only on opt-in.
+Assert-True ((@($defaultFirewall.LanRemote) -join ",") -eq "LocalSubnet") "LAN allow rule must be LocalSubnet only"
+Assert-True ((@($tailscaleFirewall.TailscaleRemote) -join ",") -eq "100.64.0.0/10") "Tailscale allow rule must be 100.64.0.0/10 only"
+Assert-True (@($defaultFirewall.ProfileBlockRemote).Count -eq 0) "default policy must not carve a profile block list"
+Assert-True (-not $defaultFirewall.TailscaleAllowed) "default policy must not allow Tailscale"
+# The non-LAN block ranges must cover the public internet but never the private LAN ranges.
+$ipToNumber = { param([string]$ip) $b = [System.Net.IPAddress]::Parse($ip).GetAddressBytes(); [uint64]($b[0] * 16777216 + $b[1] * 65536 + $b[2] * 256 + $b[3]) }
+$inRanges = {
+  param([string[]]$Ranges, [string]$Ip)
+  $v = & $ipToNumber $Ip
+  foreach ($r in $Ranges) {
+    if ($r -notmatch '^\d+\.\d+\.\d+\.\d+-\d+\.\d+\.\d+\.\d+$') { continue }
+    $lo, $hi = $r.Split("-") | ForEach-Object { & $ipToNumber $_ }
+    if ($v -ge $lo -and $v -le $hi) { return $true }
+  }
+  return $false
+}
+foreach ($pol in $defaultFirewall, $tailscaleFirewall) {
+  foreach ($lan in "10.1.2.3", "172.16.5.5", "172.31.255.254", "192.168.0.10", "169.254.1.1", "127.0.0.1") {
+    Assert-True (-not (& $inRanges @($pol.NonLanRanges) $lan)) "non-LAN block ranges cover LAN address $lan"
+  }
+  foreach ($public in "8.8.8.8", "1.1.1.1", "203.0.113.5", "100.200.0.1") {
+    Assert-True (& $inRanges @($pol.NonLanRanges) $public) "non-LAN block ranges miss public address $public"
+  }
+}
+Assert-True (& $inRanges @($defaultFirewall.NonLanRanges) "100.64.0.1") "default policy does not block CGNAT 100.64.0.1"
+Assert-True (-not (& $inRanges @($tailscaleFirewall.NonLanRanges) "100.64.0.1")) "Tailscale policy still blocks 100.64.0.1"
+Assert-True (-not (& $inRanges @($tailscaleFirewall.NonLanRanges) "100.127.255.254")) "Tailscale policy still blocks 100.127.255.254"
+Assert-True (& $inRanges @($tailscaleFirewall.ProfileBlockRemote) "8.8.8.8") "profile block must cover public addresses"
+Assert-True (-not (& $inRanges @($tailscaleFirewall.ProfileBlockRemote) "100.64.0.1")) "profile block must exempt Tailscale peers"
 
 # The offline address validator itself must reject the formats Windows Firewall refuses.
 foreach ($bad in @("::/0", "0.0.0.0/0", "10.0.0.1/8", "2000::1/3", "", " ", "1.2.3.4,5.6.7.8", "10.1", "9.0.0.0-1.0.0.0",
@@ -151,6 +245,11 @@ $setupText = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.ps1") -Raw
 Assert-True ($setupText -match '\[switch\]\$OverwriteEnv') "setup.ps1 has no explicit .env overwrite switch"
 Assert-True ($setupText -match '\[switch\]\$AllowTailscale') "setup.ps1 has no explicit Tailscale switch"
 Assert-True ($setupText -match '-not \(Test-Path \$envFile\) -or \$OverwriteEnv') "setup.ps1 does not preserve .env by default"
+# The backup must happen before the overwrite (the WriteAllText of the new .env).
+$backupAt = $setupText.IndexOf('Backup-EnvFile -Path $envFile')
+$writeAt = $setupText.IndexOf('WriteAllText($envFile')
+Assert-True ($backupAt -gt 0 -and $writeAt -gt $backupAt) "setup.ps1 must back up .env (Backup-EnvFile) before overwriting it"
+Assert-True ($setupText -match '\[string\]\$AllowedHosts') "setup.ps1 has no -AllowedHosts option"
 
 # PowerShell variable names are case-insensitive: assigning e.g. $allowTailscale = "..." in setup.ps1
 # overwrites [switch]$AllowTailscale and throws "Boolean parameters accept only Boolean values and numbers".
@@ -218,7 +317,8 @@ $firewallPolicy = Get-SugoFirewallPolicy -AllowTailscale:$AllowTailscale
     $cases = @(
       @{ Args = @(); Expect = "AllowTailscale=False;SkipFirewall=False;Port=3000;TailscaleAllowed=False" },
       @{ Args = @("-AllowTailscale"); Expect = "AllowTailscale=True;SkipFirewall=False;Port=3000;TailscaleAllowed=True" },
-      @{ Args = @("-AllowTailscale", "-SkipFirewall", "-Port", "3100"); Expect = "AllowTailscale=True;SkipFirewall=True;Port=3100;TailscaleAllowed=True" }
+      @{ Args = @("-AllowTailscale", "-SkipFirewall", "-Port", "3100"); Expect = "AllowTailscale=True;SkipFirewall=True;Port=3100;TailscaleAllowed=True" },
+      @{ Args = @("-AllowedHosts", ".my-tailnet.ts.net"); Expect = "AllowTailscale=False;SkipFirewall=False;Port=3000;TailscaleAllowed=False" }
     )
     foreach ($case in $cases) {
       $out = & $sh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $stub @($case.Args) 2>&1

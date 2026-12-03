@@ -41,7 +41,7 @@ function Test-UpdatePausedByMaintenance {
   if (-not $status.Exists) { return $false }
   if ($status.Stale) {
     $ageHours = [Math]::Round($status.Age.TotalHours, 1)
-    Write-Log "WARNING: stale maintenance.lock detected (age $ageHours hours, pid $($status.ProcessId)); removing it so updates can resume"
+    Write-Log "WARNING: stale maintenance.lock detected ($($status.StaleReason); age $ageHours hours, pid $($status.ProcessId)); removing it so updates can resume"
     Remove-Item -LiteralPath $status.Path -Force
     return $false
   }
