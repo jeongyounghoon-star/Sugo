@@ -26,8 +26,17 @@ npm run dev        # http://localhost:3000
 npm test           # 단위 테스트 (vitest)
 npm run lint
 npm run typecheck
-npm run build && npm start
 ```
+
+프로덕션 모드로 직접 띄우려면 (`next.config.ts` 가 `output: "standalone"` 이라 `next start` 는 쓰지 않습니다. 실제 운영은 Docker 이미지가 같은 방식으로 실행합니다):
+
+```bash
+npm run build
+cp -r .next/static .next/standalone/.next/static && cp -r public .next/standalone/public
+PIN_PEPPER=<아무 비밀 문자열> SETUP_CODE=<8자리 숫자> DATABASE_URL=postgres://... PORT=3000 HOSTNAME=127.0.0.1 node .next/standalone/server.js
+```
+
+`NODE_ENV=production` 에서는 `PIN_PEPPER`, `SETUP_CODE` 가 없으면 서버가 시작을 거부합니다 (`lib/server/env.ts`). 집 PC 설치는 이 과정을 `deploy/setup.ps1` 이 대신합니다.
 
 DB 없이도 화면은 뜨지만 프로필/진도 저장은 Postgres 가 필요합니다. 로컬에서 DB 까지 쓰려면 `DATABASE_URL=postgres://...` 를 주고 실행하세요 (서버 시작 시 `db/migrations` 자동 적용).
 스키마를 바꾸면 `npm run db:generate` 로 마이그레이션 SQL 을 만들어 커밋합니다. API/동기화 테스트는 메모리 Postgres(PGlite)로 돌아서 DB 설치가 필요 없습니다.

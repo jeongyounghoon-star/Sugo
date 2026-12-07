@@ -6,7 +6,7 @@ import { RateLimiter } from "./rateLimit";
 
 /**
  * API 공통 처리:
- * - 집 LAN 전용이므로 Host가 IP/localhost/.local/ALLOWED_HOSTS일 때만 응답 (DNS 리바인딩 방어)
+ * - 집 LAN 전용이므로 Host가 IP/localhost/.local/ALLOWED_HOSTS(정확한 이름, 또는 ".tailnet.ts.net" 처럼 점으로 시작하면 그 아래 전부)일 때만 응답 (DNS 리바인딩 방어)
  * - 다른 사이트에서 온 요청(Origin 불일치)과 JSON이 아닌 쓰기 요청 거부 (CSRF 방어)
  * - 요청 크기 제한, 간단한 rate limit
  * - 에러 응답에는 내부 정보(스택, SQL)를 넣지 않는다
@@ -51,7 +51,8 @@ export function isAllowedHost(host: string | null, extra = process.env.ALLOWED_H
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
-  return allowed.includes(name);
+  // "pc.tailnet.ts.net" = exactly that name. ".tailnet.ts.net" = any name below it (e.g. Tailscale MagicDNS).
+  return allowed.some((a) => (a.startsWith(".") ? a.length > 1 && name.endsWith(a) : a === name));
 }
 
 const limiter = new RateLimiter({ capacity: 120, refillPerSecond: 4 });

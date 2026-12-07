@@ -104,6 +104,8 @@ powershell -ExecutionPolicy Bypass -File .\deploy\setup.ps1
 powershell -ExecutionPolicy Bypass -File .\deploy\setup.ps1 -AllowTailscale
 ```
 
+Tailscale MagicDNS 이름(예: `desktop-pc.my-tailnet.ts.net`)으로 접속하려면 Host 허용 목록에도 넣어야 합니다: `setup.ps1 -AllowTailscale -AllowedHosts ".my-tailnet.ts.net"` (점으로 시작하면 그 tailnet 아래 이름 전부, 정확한 이름만 허용하려면 `desktop-pc.my-tailnet.ts.net`). 값은 `.env` 의 `ALLOWED_HOSTS` 에 저장되고, 바꾼 뒤에는 `docker compose up -d` 로 web 을 다시 시작해야 적용됩니다. IP 로 접속하면 필요 없습니다.
+
 이 옵션은 `100.64.0.0/10`만 추가 허용합니다. 공용 인터넷, 다른 공인 IPv4, 전역 IPv6는 계속 차단되며 포트포워딩이나 UPnP를 켜서는 안 됩니다. Tailscale을 더 이상 쓰지 않으면 옵션 없이 setup.ps1을 다시 실행해 허용 규칙을 제거하세요.
 
 상태 확인:
